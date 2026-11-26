@@ -4,3 +4,10 @@ option(
     value: 'enabled',
     description: 'Enable Unit tests for tcu_muxer',
 )
+
+option(
+    'tx_passthrough',
+    type: 'boolean',
+    value: false,
+    description: 'Transmit client input without channel selectors or escaping',
+)

@@ -2,6 +2,10 @@ project('tcu_muxer', 'c', version: '0.1', meson_version: '>=1.6.0')
 
 thread_dep = dependency('threads')
 
+if get_option('tx_passthrough')
+    add_project_arguments('-DTX_PASSTHROUGH=1', language: 'c')
+endif
+
 executable(
     'tcu_muxer',
     ['tcu_com.c', 'raw_capture.c', 'rx_stall.c'],
@@ -21,6 +25,15 @@ if get_option('tests').allowed()
         ['tcu_com.c', 'raw_capture.c', 'rx_stall.c'],
         c_args: '-DUUCP_DIR="/tmp"',
         dependencies: thread_dep,
+    )
+    test(
+        'tx-passthrough',
+        python,
+        args: [
+            files('tests/test_tx_passthrough.py'),
+            hup_test_muxer,
+        ] + (get_option('tx_passthrough') ? ['--passthrough'] : []),
+        timeout: 30,
     )
     test(
         'physical-uart-hup-reopen',
