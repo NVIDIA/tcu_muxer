@@ -45,6 +45,10 @@
 #include "rx_stall.h"
 #include "uart-proto.h"
 
+#ifndef TX_PASSTHROUGH
+#define TX_PASSTHROUGH 0
+#endif
+
 struct reply_ctx {
     unsigned char data[2048];
     unsigned int length;
@@ -2363,6 +2367,7 @@ ut_static int write_data_to_uart(unsigned char pty_idx, const unsigned char *dat
 {
     const unsigned char esc = UART_PROTO_ESC_START;
     const unsigned char esc_esc = UART_PROTO_ESC_ESC;
+    const bool frame_tx = pty_idx != raw_pty_idx && !TX_PASSTHROUGH;
     size_t data_index;
     ssize_t r;
     size_t encoded_buf_index = 0;
@@ -2423,8 +2428,8 @@ ut_static int write_data_to_uart(unsigned char pty_idx, const unsigned char *dat
         chunk_size = (len - processed > MAX_WRITE_CHUNK_SIZE) ?
                      MAX_WRITE_CHUNK_SIZE : (len - processed);
 
-        /* Add tag header only for the first chunk of non-raw PTY */
-        if (processed == 0 && pty_idx != raw_pty_idx) {
+        /* RAW and passthrough transmit without protocol framing. */
+        if (processed == 0 && frame_tx) {
             WRITE_BYTE_TO_ENCODED_BUF(esc);
             WRITE_BYTE_TO_ENCODED_BUF(tags[pty_idx].value);
         }
@@ -2432,7 +2437,7 @@ ut_static int write_data_to_uart(unsigned char pty_idx, const unsigned char *dat
         for (data_index = 0; data_index < chunk_size; data_index++) {
             // send data
             WRITE_BYTE_TO_ENCODED_BUF(data[processed + data_index]);
-            if (data[processed + data_index] == esc && pty_idx != raw_pty_idx) {
+            if (frame_tx && data[processed + data_index] == esc) {
                 WRITE_BYTE_TO_ENCODED_BUF(esc_esc);
             }
         }

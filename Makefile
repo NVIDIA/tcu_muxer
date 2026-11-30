@@ -15,6 +15,7 @@ check: tcu_muxer_integration tcu_muxer_rx_stall_test tcu_muxer_stall_fixture tcu
 	./tcu_muxer_pty_test
 	./tcu_muxer_rx_stall_test
 	python3 tests/test_physical_uart_hup.py ./tcu_muxer_integration
+	python3 tests/test_tx_passthrough.py ./tcu_muxer_integration
 	python3 tests/test_silent_rx_stall.py ./tcu_muxer_stall_fixture
 
 tcu_muxer: $(SOURCES) rx_stall.h

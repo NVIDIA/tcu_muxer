@@ -161,14 +161,29 @@ and every VSER reports any bytes discarded from its output queue as
 lock. A nonzero `shutdown_dropped` value makes the corresponding evidence
 boundary incomplete; it is never presented as successful delivery.
 
+## Transmit client input unchanged
+
+TX passthrough is disabled by default. Enable it at build time with Meson:
+
+```sh
+meson setup build -Dtx_passthrough=true
+meson compile -C build
+```
+
+When enabled, non-RAW client input is sent without channel selectors or
+escaping: `41 ff 42` transmits as `41 ff 42`. All client PTYs share the peer's
+current input channel. RX routing, UART resets, and RAW write opt-in (`-w`)
+remain unchanged. Set `-Dtx_passthrough=false` for normal TX framing.
+
 ## Physical UART transmit reliability
 
-Data written by an obmc-console client is tagged and escaped, then admitted as a
-complete encoded block into a bounded 4 MiB shared TX queue. Normal commands and
-the 1.3 MiB qualification stream fit inside this smoothing window. When the
-finite queue is full, the input worker waits instead of continuing to drain the
-PTY. Kernel backpressure then propagates through the corrected obmc-console
-relay and SSH to the original sender without discarding an unwritten suffix.
+Data written by an obmc-console client is tagged and escaped (unless passthrough
+is enabled), then admitted as a complete encoded block into a bounded 4 MiB
+shared TX queue. Normal commands and the 1.3 MiB qualification stream fit inside
+this smoothing window. When the finite queue is full, the input worker waits
+instead of continuing to drain the PTY. Kernel backpressure then propagates
+through the corrected obmc-console relay and SSH to the original sender without
+discarding an unwritten suffix.
 
 One physical UART worker preserves the order of all VSER blocks. It submits at
 most 1024 bytes per `write()`, retains the exact unwritten suffix, and removes
