@@ -136,13 +136,53 @@ def replace_symlink(link: Path, target: str) -> None:
     os.replace(replacement, link)
 
 
+def check_alias_startup_failure(muxer: str) -> None:
+    """An alias conflict must clean earlier aliases but preserve the conflict."""
+    with tempfile.TemporaryDirectory(prefix="tcu-alias-failure-") as directory:
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            device = Path(directory) / "physical-uart"
+            device.symlink_to(os.ttyname(slave))
+            aliases = Path(directory) / "aliases"
+            aliases.mkdir()
+            (aliases / "BPMP").write_text("existing file")
+            result = subprocess.run(
+                [muxer, "-d", str(device), "-a", str(aliases)],
+                capture_output=True,
+                timeout=10,
+                start_new_session=True,
+            )
+            if (
+                result.returncode != 255
+                or b"cannot create alias" not in result.stderr
+            ):
+                raise AssertionError("alias conflict did not fail startup")
+            if {entry.name for entry in aliases.iterdir()} != {"BPMP"}:
+                raise AssertionError(
+                    "failed startup left created aliases behind"
+                )
+            if (aliases / "BPMP").read_text() != "existing file":
+                raise AssertionError(
+                    "failed startup changed the conflicting file"
+                )
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} /path/to/tcu_muxer")
 
     muxer = str(Path(sys.argv[1]).resolve())
+    check_alias_startup_failure(muxer)
     with tempfile.TemporaryDirectory(prefix="tcu-hup-") as temporary_dir:
         device = Path(temporary_dir) / "physical-uart"
+        aliases = Path(temporary_dir) / "aliases"
+        aliases.mkdir()
+        (aliases / "PSC").symlink_to("/dev/pts/stale")
+        (aliases / "keep.txt").write_text("unrelated file")
         old_master, old_slave = pty.openpty()
         new_master, new_slave = pty.openpty()
         tty.setraw(old_slave)
@@ -152,13 +192,17 @@ def main() -> int:
         device.symlink_to(os.ttyname(old_slave))
 
         process = subprocess.Popen(
-            [muxer, "-d", str(device), "-p", "1000"],
+            [muxer, "-d", str(device), "-p", "1000", "-a", str(aliases)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             # Keep startup inventory reads aligned with select(2). Buffered
             # pipes could prefetch later PTY lines into Python while leaving
             # the underlying descriptor no longer readable.
             bufsize=0,
+            # Model a systemd service: opening a slave without O_NOCTTY
+            # would acquire a controlling terminal and closing its master
+            # during cleanup would terminate the muxer with SIGHUP.
+            start_new_session=True,
         )
         ccplex_fd = -1
         writer: threading.Thread | None = None
@@ -169,6 +213,16 @@ def main() -> int:
             read_until(old_master, RESET, 5)
             ccplex_fd = os.open(ccplex_path, os.O_RDWR | os.O_NOCTTY)
             tty.setraw(ccplex_fd)
+            if os.readlink(aliases / CCPLEX_NAME) != ccplex_path:
+                raise AssertionError("CCPLEX alias does not point to its PTY")
+            if not (aliases / "RAW").is_symlink():
+                raise AssertionError("missing RAW alias")
+            if os.readlink(aliases / "PSC") == "/dev/pts/stale":
+                raise AssertionError("stale PSC alias was not refreshed")
+            # Cleanup must preserve names replaced by another user/process.
+            replace_symlink(aliases / "PSC", "/dev/pts/other-owner")
+            (aliases / "BPMP").unlink()
+            (aliases / "BPMP").write_text("replacement file")
 
             # Leave the old physical master unread after its reset. This fills
             # the physical PTY and guarantees TX is active/backpressured when
@@ -232,6 +286,17 @@ def main() -> int:
                     f"muxer exited with {process.returncode}:\n"
                     f"{stderr.decode(errors='replace')}"
                 )
+            remaining = {entry.name for entry in aliases.iterdir()}
+            if remaining != {"PSC", "BPMP", "keep.txt"}:
+                raise AssertionError(
+                    f"unexpected aliases after stop: {remaining}"
+                )
+            if os.readlink(aliases / "PSC") != "/dev/pts/other-owner":
+                raise AssertionError("cleanup changed another owner's symlink")
+            if (aliases / "BPMP").read_text() != "replacement file":
+                raise AssertionError("cleanup changed a replacement file")
+            if (aliases / "keep.txt").read_text() != "unrelated file":
+                raise AssertionError("cleanup changed an unrelated file")
 
             matches = LIFECYCLE_RE.findall(stderr)
             if not matches:

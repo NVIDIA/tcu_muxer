@@ -214,6 +214,192 @@ const struct tag *tags = NULL;
 int num_proc = 0;
 int default_tag_idx = 0;
 
+/* Values 0xfa through 0xff are reserved UART protocol commands. */
+#define MAX_CONFIG_TAGS UART_PROTO_ESC_NAME_DELIM
+#define MAX_TAG_NAME 64
+static void free_tag_table(const struct tag *table, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+        free(table[i].name);
+    free((void *)table);
+}
+
+static void reset_tags(void)
+{
+    /* The built-in table has static storage; only loaded tables are owned. */
+    if (tags != chip_tags)
+        free_tag_table(tags, num_proc);
+    tags = chip_tags;
+    num_proc = sizeof(chip_tags) / sizeof(chip_tags[0]);
+}
+
+/* Replace stale symlinks on restart, but never remove other file types. */
+static int create_pty_alias(int directory_fd, const char *name,
+                            const char *device)
+{
+    struct stat status;
+
+    if (fstatat(directory_fd, name, &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISLNK(status.st_mode)) {
+            errno = EEXIST;
+            return -1;
+        }
+        if (unlinkat(directory_fd, name, 0) < 0)
+            return -1;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    return symlinkat(device, directory_fd, name);
+}
+
+/* Remove only this instance's alias: 1 removed, 0 skipped, -1 failed. */
+static int remove_pty_alias(int directory_fd, const char *directory,
+                            const char *name, const char *device)
+{
+    char target[MAX_PATH];
+    ssize_t length = readlinkat(directory_fd, name, target, sizeof(target));
+
+    if (length < 0) {
+        if (errno == ENOENT)
+            return 0;
+        if (errno == EINVAL) {
+            fprintf(stderr, "WARNING: keeping alias path %s/%s: not a symlink\n",
+                    directory, name);
+            return 0;
+        }
+        return -1;
+    }
+    if ((size_t)length != strlen(device) ||
+        memcmp(target, device, (size_t)length) != 0) {
+        fprintf(stderr,
+                "WARNING: keeping alias %s/%s: target=%.*s expected=%s\n",
+                directory, name, (int)length, target, device);
+        return 0;
+    }
+    if (unlinkat(directory_fd, name, 0) < 0) {
+        if (errno != ENOENT)
+            return -1;
+        return 0;
+    }
+    return 1;
+}
+
+static char *trim_config(char *text)
+{
+    char *end;
+
+    while (isspace((unsigned char)*text))
+        text++;
+    end = text + strlen(text);
+    while (end > text && isspace((unsigned char)end[-1]))
+        *--end = '\0';
+    return text;
+}
+
+static int load_tag_config(const char *filename)
+{
+    struct tag *loaded_tags = NULL;
+    FILE *file = fopen(filename, "r");
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    size_t line_number = 0;
+    size_t count = 0;
+    int result = -1;
+    const char *error = NULL;
+
+    if (!file) {
+        fprintf(stderr, "ERROR: cannot open tag config %s: %s\n",
+                filename, strerror(errno));
+        return -1;
+    }
+
+    while ((length = getline(&line, &capacity, file)) != -1) {
+        char *name, *value, *end, *cursor;
+        unsigned long number;
+        struct tag *resized_tags;
+        size_t i;
+
+        line_number++;
+        error = "expected NAME = VALUE with a unique name and tag";
+        if (memchr(line, '\0', (size_t)length))
+            goto out;
+        cursor = strchr(line, '#');
+        if (cursor)
+            *cursor = '\0';
+        name = trim_config(line);
+        if (!*name)
+            continue;
+        value = strchr(name, '=');
+        if (!value)
+            goto out;
+        *value++ = '\0';
+        name = trim_config(name);
+        value = trim_config(value);
+        if (!*name || strlen(name) >= MAX_TAG_NAME ||
+            !strcmp(name, RAW_PTY))
+            goto out;
+        for (cursor = name; *cursor; cursor++) {
+            if (!((*cursor >= 'a' && *cursor <= 'z') ||
+                  (*cursor >= 'A' && *cursor <= 'Z') ||
+                  (*cursor >= '0' && *cursor <= '9') ||
+                  *cursor == '_' || *cursor == '-'))
+                goto out;
+        }
+        if (!isdigit((unsigned char)*value))
+            goto out;
+        errno = 0;
+        number = strtoul(value, &end, 0);
+        if (errno || end == value || *end || number >= MAX_CONFIG_TAGS)
+            goto out;
+        for (i = 0; i < count; i++) {
+            if (!strcmp(name, loaded_tags[i].name) ||
+                number == loaded_tags[i].value)
+                goto out;
+        }
+        if (count >= MAX_CONFIG_TAGS)
+            goto out;
+        resized_tags = realloc(loaded_tags, (count + 1) * sizeof(*loaded_tags));
+        if (!resized_tags) {
+            error = "cannot allocate tag table";
+            goto out;
+        }
+        loaded_tags = resized_tags;
+        loaded_tags[count].name = strdup(name);
+        if (!loaded_tags[count].name) {
+            error = "cannot allocate tag name";
+            goto out;
+        }
+        loaded_tags[count].value = (unsigned char)number;
+        count++;
+    }
+    if (!feof(file)) {
+        error = "failed to read tag config";
+        goto out;
+    }
+    if (!count) {
+        error = "tag config contains no entries";
+        goto out;
+    }
+    /* Replace the active table only after the complete file is valid. */
+    reset_tags();
+    tags = loaded_tags;
+    num_proc = count;
+    loaded_tags = NULL;
+    result = 0;
+
+out:
+    if (result)
+        fprintf(stderr, "ERROR: %s:%zu: %s\n", filename, line_number, error);
+    if (loaded_tags)
+        free_tag_table(loaded_tags, count);
+    free(line);
+    fclose(file);
+    return result;
+}
+
 int disable_patch = 1; // patch line ending
 bool log_timestamp_enabled = false;
 ut_static char* save_output_path = NULL;
@@ -276,7 +462,8 @@ struct thread_data
     unsigned int id;
     pthread_mutex_t write_lock;
     bool write_lock_initialized;
-    char device_name[128];
+    char device_name[MAX_PATH];
+    bool alias_created;
     /* The UART reader is the sole producer and this VSER's worker is the sole
      * consumer. All queue state is protected by output_lock. */
     unsigned char *output_queue;
@@ -1739,7 +1926,9 @@ ut_static int uucp_set_filelock_name(void)
 
     device_name = strchr(tty_device + 1, '/');
     device_name = device_name ? device_name + 1 : tty_device;
-    strncpy(buf, device_name, sizeof(buf) - 1);
+    ret = snprintf(buf, sizeof(buf), "%s", device_name);
+    if (ret < 0 || (size_t)ret >= sizeof(buf))
+        return -1;
     ptr = buf;
     len = strlen(ptr);
     for (i = 0; i < len; i++) {
@@ -2441,6 +2630,10 @@ void print_usage(char *argv[])
 {
     fprintf(stderr, "Usage: %s [OPTION]...\n", argv[0]);
     fprintf(stderr, "Options:\n");
+    fprintf(stderr, "\t -a <path>: "
+            "Create named aliases for all PTYs (including RAW) in directory <path>\n");
+    fprintf(stderr, "\t -c <path>: "
+            "Load ordered UART tags from config file <path>\n");
     fprintf(stderr, "\t -h       : "
             "Print this help screen\n");
     fprintf(stderr, "\t -i       : "
@@ -2470,6 +2663,9 @@ void print_usage(char *argv[])
 
 int main(int argc, char *argv[])
 {
+    const char *alias_directory = NULL;
+    int alias_directory_fd = -1;
+    const char *tag_config_path = NULL;
     char *raw_log_file_path = NULL;
     size_t max_log_size = 0;
     pthread_t tty_thread;
@@ -2487,6 +2683,7 @@ int main(int argc, char *argv[])
     bool physical_tty_lifecycle_initialized = false;
     bool tty_write_lock_initialized = false;
     int status = -1;
+    size_t aliases_removed = 0, aliases_skipped = 0, alias_errors = 0;
     int result;
     int opt;
     int i;
@@ -2514,9 +2711,15 @@ int main(int argc, char *argv[])
     native_raw_capture_path = NULL;
     native_raw_capture_enabled = false;
 
-    while ((opt = getopt(argc, argv, ":d:r:s:l:R:z:p:hitw")) != -1) {
+    while ((opt = getopt(argc, argv, ":a:c:d:r:s:l:R:z:p:hitw")) != -1) {
         switch (opt)
         {
+            case 'a':
+                alias_directory = optarg;
+                break;
+            case 'c':
+                tag_config_path = optarg;
+                break;
             case 'd':
                 tty_device = optarg;
                 break;
@@ -2575,15 +2778,47 @@ int main(int argc, char *argv[])
         }
     }
 
+    muxer_log_init(&tty_data.log);
+    tty_data.fd = -1;
+
+    /* Handle service stops during startup as well as normal operation. */
+    memset(&stop_action, 0, sizeof(stop_action));
+    stop_action.sa_handler = handle_stop_request;
+    sigemptyset(&stop_action.sa_mask);
+    if (sigaction(SIGINT, &stop_action, NULL) != 0 ||
+        sigaction(SIGTERM, &stop_action, NULL) != 0) {
+        fprintf(stderr, "ERROR: failed to install stop signal handlers: %s\n",
+                strerror(errno));
+        return EXIT_FAILURE;
+    }
+
     tags = chip_tags;
     num_proc = sizeof(chip_tags) / sizeof(chip_tags[0]);
+    if (tag_config_path && load_tag_config(tag_config_path))
+        return EXIT_FAILURE;
     default_tag_idx = num_proc - 1; // last tag is the default tag
+
+    if (!is_tcu_muxer_started())
+        goto cancel_startup;
+    if (alias_directory) {
+        if (mkdir(alias_directory, 0755) < 0 && errno != EEXIST) {
+            fprintf(stderr, "ERROR: cannot create alias directory %s: %s\n",
+                    alias_directory, strerror(errno));
+            reset_tags();
+            return EXIT_FAILURE;
+        }
+        alias_directory_fd = open(alias_directory,
+                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (alias_directory_fd < 0) {
+            fprintf(stderr, "ERROR: cannot open alias directory %s: %s\n",
+                    alias_directory, strerror(errno));
+            reset_tags();
+            return EXIT_FAILURE;
+        }
+    }
 
     pty_max_count = num_proc + 1;
     raw_pty_idx = pty_max_count - 1; // last pty is the raw pty
-
-    muxer_log_init(&tty_data.log);
-    tty_data.fd = -1;
 
     pty_input_threads = calloc((size_t)pty_max_count, sizeof(*pty_input_threads));
     pty_output_threads = calloc((size_t)pty_max_count, sizeof(*pty_output_threads));
@@ -2604,6 +2839,8 @@ int main(int argc, char *argv[])
         goto cleanup;
     }
     physical_tty_lifecycle_initialized = true;
+    if (!is_tcu_muxer_started())
+        goto cancel_startup;
     result = open_tty_device();
     if (result < 0) {
         fprintf(stderr, "ERROR: failed to open in read mode %s\n", tty_device);
@@ -2625,6 +2862,8 @@ int main(int argc, char *argv[])
         closedir(dir);
     }
 
+    if (!is_tcu_muxer_started())
+        goto cancel_startup;
     if (raw_log_file_path) {
         if (muxer_log_open(&tty_data.log, raw_log_file_path, max_log_size)) {
             fprintf(stderr, "ERROR: raw log file open failed!\n");
@@ -2655,6 +2894,8 @@ int main(int argc, char *argv[])
     }
     physical_tx_queue_initialized = true;
 
+    if (!is_tcu_muxer_started())
+        goto cancel_startup;
     if (native_raw_capture_path) {
         result = raw_capture_start(native_raw_capture_path,
                                    RAW_CAPTURE_DEFAULT_FILE_SIZE,
@@ -2671,7 +2912,11 @@ int main(int argc, char *argv[])
     for_each_pty(i, pty) {
         char *name = NULL;
         int ret;
-        int fd = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+        int fd;
+
+        if (!is_tcu_muxer_started())
+            goto cancel_startup;
+        fd = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
 
         if (fd < 0) {
             fprintf(stderr, "ERROR: posix_openpt failed for guest %d\n", i);
@@ -2708,8 +2953,12 @@ int main(int argc, char *argv[])
             if (muxer_log_open(&pty->log, savefile, max_log_size))
                 fprintf(stderr, "ERROR: logfile: %s open failed!\n", savefile);
         }
-        ptsname_r(fd, pty->device_name,
-                  sizeof(pty->device_name));
+        ret = ptsname_r(fd, pty->device_name, sizeof(pty->device_name));
+        if (ret != 0) {
+            fprintf(stderr, "ERROR: cannot resolve PTY name: %s\n",
+                    strerror(ret));
+            goto cleanup;
+        }
         pty->id = i;
         result = pthread_mutex_init(&pty->write_lock, NULL);
         if (result != 0) {
@@ -2725,7 +2974,9 @@ int main(int argc, char *argv[])
             goto cleanup;
         }
         {
-            int slave = open(pty->device_name, O_RDWR);
+            /* A controlling terminal stays attached after close(slave).
+             * Use O_NOCTTY to avoid SIGHUP when closing the master. */
+            int slave = open(pty->device_name, O_RDWR | O_NOCTTY);
             if (slave < 0) {
                 fprintf(stderr, "ERROR: failed to open %s\n", pty->device_name);
                 goto cleanup;
@@ -2735,20 +2986,20 @@ int main(int argc, char *argv[])
             tcsetattr (slave, TCSANOW, &options);
             close(slave);
         }
+        if (alias_directory_fd >= 0) {
+            if (create_pty_alias(alias_directory_fd, name, pty->device_name)) {
+                fprintf(stderr, "ERROR: cannot create alias %s/%s: %s\n",
+                        alias_directory, name, strerror(errno));
+                goto cleanup;
+            }
+            pty->alias_created = true;
+        }
         fprintf(stdout, "%s\t%s\n", pty->device_name, name);
     }
+    /* Keep the alias_directory_fd open so cleanup can remove this instance's aliases. */
 
     fflush(stdout);
 
-    memset(&stop_action, 0, sizeof(stop_action));
-    stop_action.sa_handler = handle_stop_request;
-    sigemptyset(&stop_action.sa_mask);
-    if (sigaction(SIGINT, &stop_action, NULL) != 0 ||
-        sigaction(SIGTERM, &stop_action, NULL) != 0) {
-        fprintf(stderr, "ERROR: failed to install stop signal handlers: %s\n",
-                strerror(errno));
-        goto cleanup;
-    }
     memset(&stats_action, 0, sizeof(stats_action));
     stats_action.sa_handler = handle_output_stats_request;
     sigemptyset(&stats_action.sa_mask);
@@ -2841,6 +3092,22 @@ cleanup:
     muxer_log_close(&tty_data.log);
     if (pty_data) {
         for_each_pty(i, pty) {
+            if (alias_directory_fd >= 0 && pty->alias_created) {
+                const char *name = i == raw_pty_idx ? RAW_PTY : tags[i].name;
+
+                int removed = remove_pty_alias(alias_directory_fd, alias_directory,
+                                               name, pty->device_name);
+
+                if (removed < 0) {
+                    alias_errors++;
+                    fprintf(stderr, "WARNING: cannot remove alias %s/%s: %s\n",
+                            alias_directory, name, strerror(errno));
+                } else if (removed > 0) {
+                    aliases_removed++;
+                } else {
+                    aliases_skipped++;
+                }
+            }
             if (pty->fd >= 0)
                 close(pty->fd);
             muxer_log_close(&pty->log);
@@ -2848,6 +3115,11 @@ cleanup:
             if (pty->write_lock_initialized)
                 pthread_mutex_destroy(&pty->write_lock);
         }
+    }
+    if (alias_directory_fd >= 0) {
+        fprintf(stderr, "INFO: alias cleanup: directory=%s removed=%zu skipped=%zu errors=%zu\n",
+                alias_directory, aliases_removed, aliases_skipped, alias_errors);
+        close(alias_directory_fd);
     }
     if (tty_write_lock_initialized)
         pthread_mutex_destroy(&tty_data.write_lock);
@@ -2860,5 +3132,10 @@ cleanup:
     free(pty_output_threads);
     free(pty_data);
     pty_data = NULL;
+    reset_tags();
     return status;
+
+cancel_startup:
+    status = 0;
+    goto cleanup;
 }

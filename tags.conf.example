@@ -1,0 +1,17 @@
+# Entries define PTY order. The last entry is the default channel.
+# This matches the built-in table. RAW is appended automatically.
+PSC = 0xe1
+BPMP = 0xe2
+OOBHUB = 0xe3
+SatMC = 0xe4
+RAS = 0xe5
+CCPLEX-ROOT = 0xe6
+TZ = 0xe7
+CCPLEX-REALM = 0xe8
+MSEQ = 0xea
+PCORE = 0xeb
+C2C = 0xec
+DBG2 = 0xed
+RSVD15 = 0xef
+RSVD16 = 0xf0
+CCPLEX = 0xe9

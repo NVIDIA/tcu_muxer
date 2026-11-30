@@ -4,6 +4,86 @@
 physical UART descriptor, decodes TCU channel tags, and exposes one
 pseudo-terminal and optional log per firmware channel.
 
+## Usage
+
+Start the muxer with the built-in tag table and default baud rate:
+
+```sh
+tcu_muxer -d /dev/ttyUSB0
+```
+
+Use `tcu_muxer -h` to list all options. The following options configure client
+tags and provide named paths for consumers.
+
+### Configurable client tags
+
+Without `-c`, the muxer uses its built-in client tag table. To supply a custom
+table, create `/etc/tcu-muxer/tags.conf`. This complete example matches the
+current built-in tags and their order:
+
+```ini
+# Entries define PTY order; the last entry is the default channel.
+PSC = 0xe1
+BPMP = 0xe2
+OOBHUB = 0xe3
+SatMC = 0xe4
+RAS = 0xe5
+CCPLEX-ROOT = 0xe6
+TZ = 0xe7
+CCPLEX-REALM = 0xe8
+MSEQ = 0xea
+PCORE = 0xeb
+C2C = 0xec
+DBG2 = 0xed
+RSVD15 = 0xef
+RSVD16 = 0xf0
+CCPLEX = 0xe9
+```
+
+Start the muxer with the configuration file:
+
+```sh
+tcu_muxer -d /dev/ttyUSB0 -c /etc/tcu-muxer/tags.conf
+```
+
+Each entry is `NAME = VALUE`. Blank lines and `#` comments are allowed. Values
+accept hexadecimal (`0xe1`), decimal (`225`), or octal (`0341`) notation. Names
+must contain 1 to 63 ASCII letters, digits, underscores, or hyphens. Names and
+values must be unique. `RAW` is reserved for the automatically appended raw PTY.
+Values `0xfa` through `0xff` are reserved for UART protocol commands and cannot
+be configured as client tags.
+
+The file replaces the entire table. Entry order determines PTY order; the last
+entry is the default channel used after a protocol reset. Changing the order or
+number of entries can affect existing PTY paths. Tags must match the protocol
+used by the connected firmware. Restart the muxer after edits. An unreadable,
+empty, or invalid config stops startup before opening UART or creating PTYs; an
+explicitly supplied config never silently falls back to the built-in table.
+
+### Named PTY aliases
+
+Use `-a <path>` to create a symlink named after each client tag, including
+`RAW`, pointing to its assigned `/dev/pts/N` device:
+
+```sh
+tcu_muxer -d /dev/ttyUSB0 -c /etc/tcu-muxer/tags.conf \
+    -a /run/tcu-host0
+```
+
+Consumers can use `/run/tcu-host0/PSC`, `/run/tcu-host0/CCPLEX`, and
+`/run/tcu-host0/RAW` rather than numeric PTY paths. This option also works with
+the built-in tag table when `-c` is omitted. Without `-a`, no alias directory or
+links are created; UART and PTY device locations do not move.
+
+The directory is created if needed; its parent must already exist. Use a
+separate directory for each running muxer instance. Existing symlinks with
+matching names are replaced on startup. Regular files and directories are never
+replaced; a conflict stops startup. On orderly shutdown or startup failure, the
+muxer removes aliases it created that still point to its PTYs. Files and links
+changed to other targets are preserved, as is the alias directory itself. Forced
+termination such as SIGKILL can leave stale links; matching names are refreshed
+on the next startup. The normal stdout PTY mapping remains unchanged.
+
 ## Receive architecture
 
 ```text
