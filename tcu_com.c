@@ -221,7 +221,7 @@ int default_tag_idx = 0;
 /* Values 0xfa through 0xff are reserved UART protocol commands. */
 #define MAX_CONFIG_TAGS UART_PROTO_ESC_NAME_DELIM
 #define MAX_TAG_NAME 64
-static void free_tag_table(const struct tag *table, size_t count)
+static void free_tag_table(struct tag *table, size_t count)
 {
     size_t i;
 
@@ -234,7 +234,7 @@ static void reset_tags(void)
 {
     /* The built-in table has static storage; only loaded tables are owned. */
     if (tags != chip_tags)
-        free_tag_table(tags, num_proc);
+        free_tag_table((struct tag *)tags, num_proc);
     tags = chip_tags;
     num_proc = sizeof(chip_tags) / sizeof(chip_tags[0]);
 }
