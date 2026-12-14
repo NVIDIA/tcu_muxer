@@ -1,5 +1,29 @@
 project('tcu_muxer', 'c', version: '0.1', meson_version: '>=1.6.0')
 
+# gcc's static analyzer follows every error path, so a malloc or FILE
+# stream that is not released fails the build. Other reports are only
+# warnings for now.
+fanalyzer_cc = meson.get_compiler('c')
+if fanalyzer_cc.get_id() == 'gcc' and fanalyzer_cc.has_argument('-fanalyzer')
+    add_project_arguments(
+        '-fanalyzer',
+        fanalyzer_cc.get_supported_arguments(
+            '-Wno-error=analyzer-possible-null-dereference',
+            '-Wno-error=analyzer-null-dereference',
+            '-Wno-error=analyzer-out-of-bounds',
+            '-Wno-error=analyzer-deref-before-check',
+            '-Wno-error=analyzer-fd-leak',
+            '-Wno-error=analyzer-infinite-loop',
+            '-Wno-error=analyzer-shift-count-overflow',
+            '-Wno-error=analyzer-shift-count-negative',
+            '-Wno-error=analyzer-allocation-size',
+            '-Wno-error=analyzer-null-argument',
+            '-Wno-error=analyzer-possible-null-argument',
+        ),
+        language: 'c',
+    )
+endif
+
 thread_dep = dependency('threads')
 
 if get_option('tx_passthrough')
